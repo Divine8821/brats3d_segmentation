@@ -1,0 +1,42 @@
+# ── Data ──────────────────────────────────────────────────────────────
+# Large NIfTI volumes — store separately or use Git LFS
+data/
+
+# ── Model weights ─────────────────────────────────────────────────────
+# 65 MB each — upload as GitHub Releases or annotate with Git LFS
+checkpoints/*.pt
+
+# ── Virtual environments ───────────────────────────────────────────────
+.venv/
+venv_multihead/
+venv/
+env/
+.env
+
+# ── Python bytecode ────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# ── Jupyter ────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── Training logs (large; keep the training graph PNG) ────────────────
+runs/*.log
+!runs/training_progression.png
+
+# ── OS artefacts ───────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE ────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+
+# ── Duplicate / scratch directories ───────────────────────────────────
+src/src/
