@@ -1,42 +1,63 @@
 """
-gradcam.py
-GradCAM explainability for multi-head 3D U-Net.
-Hooks into bottleneck layer — strongest gradient signal.
-Produces 3x4 grid: one row per tumour class, 4 views per row.
+gradcam.py — A6000 48GB edition
+Multi-method explainability for multi-head 3D U-Net.
+
+Methods:
+  1. GradCAM      — gradient-weighted activation maps at dec1 (128³)
+  2. Multi-layer GradCAM — averaged across dec1/dec2/dec3
+  3. Score-CAM    — gradient-free, cleaner spatial maps
+  4. Comparison grid — GradCAM vs Score-CAM vs GT boundary side by side
+
+Runs on CUDA. Full 128³ resolution. IoU at 5 thresholds.
+Processes N_CASES test cases. Saves per-case grids + aggregate CSV.
 
 Usage:
-    python src/gradcam.py
+    python /workspace/src/gradcam.py
 """
 from __future__ import annotations
 import sys
 import os
+import csv
+import json
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 import nibabel as nib
 import matplotlib
-matplotlib.use("Agg")
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import torch.nn.functional as F
 
 from model import UNet3D
 
 # ─── CONFIG ──────────────────────────────────────────────────────────
-COMBINED_DIR = "/workspace/data/combined"
-SPLIT_JSON   = "/workspace/data/split.json"
-MODEL_PATH   = "/workspace/checkpoints/best_model.pt"
-OUTPUT_DIR   = "/workspace/analysis/multihead3/gradcam"
-SPLIT        = "val"
-CASE_INDEX   = 0        # which test case to run GradCAM on
-CROP         = 128       # spatial crop size — fits in VRAM on CPU
-BASE_CH      = 32
-MODALITIES   = ["_flair.nii", "_t1.nii", "_t1ce.nii", "_t2.nii"]
+COMBINED_DIR   = '/workspace/data/explainability_cases'
+SPLIT_JSON     = '/workspace/split.json'
+MODEL_PATH     = '/workspace/best_model.pt'
+OUTPUT_DIR     = '/workspace/analysis/gradcam'
+SPLIT          = 'test'
+N_CASES        = 10
+START_INDEX    = 0
+CROP           = 128
+BASE_CH        = 32
+THRESH_PCT     = 75.0          # show top 25% activations
+CAM_ALPHA      = 0.50
+SCORE_CAM_CH   = 32            # top N channels for Score-CAM
+IOU_THRESHOLDS = [0.3, 0.4, 0.5, 0.6, 0.7]
+MODALITIES     = ['_flair.nii', '_t1.nii', '_t1ce.nii', '_t2.nii']
+DEVICE         = 'cuda' if torch.cuda.is_available() else 'cpu'
 # ─────────────────────────────────────────────────────────────────────
 
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+
+
+def log(msg): print(msg, flush=True)
+def norm01(a):
+    mn, mx = a.min(), a.max()
+    return (a - mn) / (mx - mn + 1e-8)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -44,86 +65,225 @@ Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 # ════════════════════════════════════════════════════════════════════
 
 class GradCAM3D:
-    """
-    GradCAM for 3D U-Net multi-head model.
-    Hooks into bottleneck — strongest, most class-discriminative gradients.
-    Runs on CPU to avoid VRAM pressure during gradient computation.
-    """
-
-    def __init__(self, model: torch.nn.Module,
-                 target_layer: torch.nn.Module):
+    def __init__(self, model, target_layer):
         self.model       = model
         self.gradients   = None
         self.activations = None
+        self._handles    = []
+        self._handles.append(
+            target_layer.register_forward_hook(self._save_act))
+        self._handles.append(
+            target_layer.register_backward_hook(self._save_grad))
 
-        target_layer.register_forward_hook(
-            lambda m, i, o: setattr(self, "activations", o.detach())
-        )
-        target_layer.register_full_backward_hook(
-            lambda m, gi, go: setattr(self, "gradients", go[0].detach())
-        )
+    def _save_act(self, m, i, o):
+        self.activations = o.detach()
 
-    def generate(self, imgs:         torch.Tensor,
-                       head_idx:     int,
-                       thresh_pct:   float = 70.0) -> np.ndarray:
-        """
-        Compute GradCAM for one binary head.
-        head_idx: 0=ED, 1=NCR, 2=ET
-        imgs    : (1, 4, D, H, W) on CPU
-        Returns : (D, H, W) float32 in [0,1], thresholded
-        """
-        morph = torch.zeros(1, 4, *imgs.shape[2:], dtype=imgs.dtype)
+    def _save_grad(self, m, gi, go):
+        if go[0] is not None:
+            self.gradients = go[0].detach()
 
+    def remove_hooks(self):
+        for h in self._handles: h.remove()
+
+    def generate(self, imgs, head_idx, thresh_pct=75.0):
+        morph = torch.zeros(1, 4, *imgs.shape[2:],
+                            device=imgs.device, dtype=imgs.dtype)
+        self.activations = None
+        self.gradients   = None
         self.model.zero_grad()
-        self.model.train()   # enable gradients
+        self.model.train()
 
-        # forward — training mode gives 6 outputs
-        outputs = self.model(imgs, morph)
-        # outputs: (ed_main, ncr_main, et_main, ed_aux, ncr_aux, et_aux)
-        # use main heads only: indices 0, 1, 2
-        head_output = outputs[head_idx]
-        score       = head_output[:, 1].sum()  # positive class score
-        score.backward()
+        with torch.enable_grad():
+            outputs = self.model(imgs, morph)
+            score   = torch.softmax(
+                outputs[head_idx], dim=1)[:, 1].mean()
+            score.backward()
 
         self.model.eval()
 
-        weights = self.gradients.mean(dim=(2, 3, 4), keepdim=True)
-        cam     = torch.relu(
-            (weights * self.activations).sum(dim=1, keepdim=True)
-        )
-        cam = F.interpolate(
-            cam, size=imgs.shape[2:],
-            mode="trilinear", align_corners=False,
-        )
-        cam = cam.squeeze().detach().numpy()
+        act_n  = self.activations.abs().mean().item() \
+                 if self.activations is not None else 0.0
+        grad_n = self.gradients.abs().mean().item()   \
+                 if self.gradients is not None else 0.0
+        log(f'    GradCAM hooks — act:{act_n:.6f}  grad:{grad_n:.6f}')
 
-        # clip outliers then normalise to [0, 1]
+        if self.activations is None or self.gradients is None:
+            log('    WARNING: hook did not fire')
+            return np.zeros(imgs.shape[2:], dtype=np.float32)
+
+        weights = self.gradients.mean(dim=(2,3,4), keepdim=True)
+        cam     = torch.relu(
+            (weights * self.activations).sum(dim=1, keepdim=True))
+        cam = F.interpolate(cam, size=imgs.shape[2:],
+                            mode='trilinear', align_corners=False)
+        cam = cam.squeeze().detach().cpu().numpy()
+
+        if cam.max() == 0.0:
+            log('    WARNING: CAM all zeros after ReLU')
+            return cam.astype(np.float32)
+
         p10, p90 = np.percentile(cam, 10), np.percentile(cam, 90)
         cam      = np.clip(cam, p10, p90)
-        cam     = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
-
-        # threshold — show only top activations
-        cam[cam < np.percentile(cam, thresh_pct)] = 0
+        cam      = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+        cam[cam < np.percentile(cam, thresh_pct)] = 0.0
 
         self.activations = None
         self.gradients   = None
-        return cam
+        torch.cuda.empty_cache()
+        return cam.astype(np.float32)
+
+
+# ════════════════════════════════════════════════════════════════════
+# MULTI-LAYER GRADCAM
+# ════════════════════════════════════════════════════════════════════
+
+def find_last_conv(block):
+    """Find last Conv3d in a Sequential block."""
+    last = None
+    for layer in block:
+        if isinstance(layer, torch.nn.Conv3d):
+            last = layer
+    return last
+
+
+def gradcam_multilayer(model, imgs, head_idx, thresh_pct=75.0):
+    """
+    Average GradCAM maps from dec1, dec2 and dec3.
+    More stable than single-layer — less sensitive to layer choice.
+    """
+    block_names = ['dec1', 'dec2', 'dec3']
+    cams = []
+
+    for block_name in block_names:
+        block      = getattr(model, block_name)
+        last_conv  = find_last_conv(block)
+        if last_conv is None:
+            log(f'  WARNING: no Conv3d found in {block_name}')
+            continue
+
+        gcam = GradCAM3D(model, last_conv)
+        cam  = gcam.generate(imgs, head_idx, thresh_pct=0.0)
+        gcam.remove_hooks()
+
+        # upsample each to full input size
+        cam_t = torch.from_numpy(cam).unsqueeze(0).unsqueeze(0).float()
+        cam_t = F.interpolate(cam_t, size=imgs.shape[2:],
+                              mode='trilinear', align_corners=False)
+        cams.append(cam_t.squeeze().numpy())
+        torch.cuda.empty_cache()
+
+    if not cams:
+        return np.zeros(imgs.shape[2:], dtype=np.float32)
+
+    avg_cam = np.stack(cams).mean(axis=0)
+    avg_cam = (avg_cam - avg_cam.min()) / \
+              (avg_cam.max() - avg_cam.min() + 1e-8)
+    avg_cam[avg_cam < np.percentile(avg_cam, thresh_pct)] = 0.0
+    return avg_cam.astype(np.float32)
+
+
+# ════════════════════════════════════════════════════════════════════
+# SCORE-CAM
+# ════════════════════════════════════════════════════════════════════
+
+def score_cam(model, imgs, head_idx, target_layer,
+              n_channels=32, thresh_pct=75.0):
+    """
+    Score-CAM — gradient-free, cleaner maps.
+    Masks input with each activation channel, measures score change.
+    n_channels: use top-N channels by variance (reduces runtime).
+    """
+    activations = {}
+    handle = target_layer.register_forward_hook(
+        lambda m, i, o: activations.update({'feat': o.detach()}))
+
+    model.eval()
+    morph = torch.zeros(1, 4, *imgs.shape[2:], device=imgs.device)
+
+    with torch.no_grad():
+        outputs    = model(imgs, morph)
+        base_score = torch.softmax(
+            outputs[head_idx], dim=1)[:, 1].mean().item()
+
+    feat = activations['feat']   # (1, C, d, h, w)
+    handle.remove()
+
+    # pick top channels by variance
+    variances = feat.squeeze(0).var(dim=(1,2,3))
+    top_idx   = variances.topk(
+        min(n_channels, feat.shape[1])).indices
+
+    scores = []
+    for ch_idx in top_idx:
+        mask = feat[0, ch_idx:ch_idx+1].unsqueeze(0)  # (1,1,d,h,w)
+        mask = F.interpolate(mask, size=imgs.shape[2:],
+                             mode='trilinear', align_corners=False)
+        mn, mx = mask.min(), mask.max()
+        mask   = (mask - mn) / (mx - mn + 1e-8)
+
+        masked = imgs * mask
+        with torch.no_grad():
+            out   = model(masked, morph)
+            score = torch.softmax(
+                out[head_idx], dim=1)[:, 1].mean().item()
+        scores.append(max(score - base_score, 0.0))
+
+    scores_t = torch.tensor(scores, dtype=torch.float32)
+
+    cam = torch.zeros(feat.shape[2:], dtype=torch.float32)
+    for i, ch_idx in enumerate(top_idx):
+        ch  = feat[0, ch_idx].cpu().float()
+        ch  = (ch - ch.min()) / (ch.max() - ch.min() + 1e-8)
+        cam += scores_t[i] * ch
+
+    cam   = cam.numpy()
+    cam_t = torch.from_numpy(cam).unsqueeze(0).unsqueeze(0)
+    cam_t = F.interpolate(cam_t, size=imgs.shape[2:],
+                          mode='trilinear', align_corners=False)
+    cam   = cam_t.squeeze().numpy()
+
+    if cam.max() == 0.0:
+        return cam.astype(np.float32)
+
+    cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+    cam[cam < np.percentile(cam, thresh_pct)] = 0.0
+    torch.cuda.empty_cache()
+    return cam.astype(np.float32)
+
+
+# ════════════════════════════════════════════════════════════════════
+# IOU
+# ════════════════════════════════════════════════════════════════════
+
+def compute_gradcam_iou(cam_3d, gt_mask, label_val,
+                         cam_threshold=0.5):
+    cam_bin = (cam_3d >= cam_threshold).astype(bool)
+    gt_bin  = (np.isin(gt_mask, label_val)
+               if isinstance(label_val, list)
+               else (gt_mask == label_val))
+    inter = (cam_bin & gt_bin).sum()
+    union = (cam_bin | gt_bin).sum()
+    if union == 0: return float('nan')
+    return round(float(inter) / float(union), 4)
+
+
+def iou_all(cam_3d, gt_mask, label_val):
+    return {t: compute_gradcam_iou(cam_3d, gt_mask, label_val, t)
+            for t in IOU_THRESHOLDS}
 
 
 # ════════════════════════════════════════════════════════════════════
 # FILE UTILITIES
 # ════════════════════════════════════════════════════════════════════
 
-def find_file(directory: Path, name: str, suffix: str) -> Path:
-    for ext in ("", ".gz"):
-        f = directory / f"{name}{suffix}{ext}"
-        if f.exists():
-            return f
-    raise FileNotFoundError(f"Not found: {name}{suffix} in {directory}")
+def find_file(directory, name, suffix):
+    for ext in ('', '.gz'):
+        f = directory / f'{name}{suffix}{ext}'
+        if f.exists(): return f
+    raise FileNotFoundError(f'Not found: {name}{suffix} in {directory}')
 
 
-def load_and_normalise(case_dir: Path) -> np.ndarray:
-    """Load + z-score normalise 4 modalities. Returns (4, D, H, W)."""
+def load_and_normalise(case_dir):
     name = case_dir.name
     vols = []
     for mod in MODALITIES:
@@ -137,8 +297,18 @@ def load_and_normalise(case_dir: Path) -> np.ndarray:
     return np.stack(vols, axis=0)
 
 
-def tumour_centre(seg: np.ndarray) -> tuple[int, int, int]:
-    """Return centre of mass of tumour mask."""
+def load_gt(case_dir):
+    name = case_dir.name
+    try:
+        seg = nib.load(str(find_file(case_dir, name, '_seg.nii'))
+                       ).get_fdata().astype(np.uint8)
+        seg[seg == 3] = 4
+        return seg
+    except FileNotFoundError:
+        return None
+
+
+def tumour_centre(seg):
     coords = np.argwhere(seg > 0)
     if len(coords) == 0:
         return tuple(s // 2 for s in seg.shape)
@@ -146,154 +316,320 @@ def tumour_centre(seg: np.ndarray) -> tuple[int, int, int]:
 
 
 # ════════════════════════════════════════════════════════════════════
+# DIAGNOSTIC
+# ════════════════════════════════════════════════════════════════════
+
+def run_diagnostic(model):
+    log('\n=== GRADIENT FLOW DIAGNOSTIC ===')
+    x = torch.zeros(1, 4, 32, 32, 32,
+                    device=DEVICE, requires_grad=True)
+    m = torch.zeros(1, 4, 32, 32, 32, device=DEVICE)
+    model.train()
+    with torch.enable_grad():
+        out   = model(x, m)
+        score = torch.softmax(out[2], dim=1)[:, 1].mean()
+        score.backward()
+    log(f'  input grad norm    : {x.grad.abs().mean().item():.8f}')
+    log(f'  dec1 last conv grad: '
+        f'{find_last_conv(model.dec1).weight.grad.abs().mean().item():.8f}')
+    log(f'  dec2 last conv grad: '
+        f'{find_last_conv(model.dec2).weight.grad.abs().mean().item():.8f}')
+    model.eval(); model.zero_grad()
+    log('=== END DIAGNOSTIC ===\n')
+    torch.cuda.empty_cache()
+
+
+# ════════════════════════════════════════════════════════════════════
+# PLOT — COMPARISON GRID  (GradCAM | Multi-GradCAM | Score-CAM | GT)
+# ════════════════════════════════════════════════════════════════════
+
+def plot_comparison_grid(case_name, crop, gt_crop,
+                          cams_grad, cams_multi, cams_score,
+                          iou_grad, iou_score, raw_image, d0,
+                          output_dir):
+    class_cfg = [
+        ('NCR / NET',           'NCR', [1]),
+        ('Peritümöral Ödem',    'ED',  [2]),
+        ('Kontrast Tutan (ET)', 'ET',  [4]),
+    ]
+    fig, axes = plt.subplots(3, 5, figsize=(28, 18),
+                             constrained_layout=True)
+    fig.patch.set_facecolor('#0d0d0d')
+    fig.suptitle(f'Explainability — {case_name}',
+                 color='white', fontsize=14, fontweight='bold')
+
+    cmaps = ['jet', 'hot', 'plasma']   # GradCAM / MultiCAM / ScoreCAM
+
+    for row, (cls_name, head_key, labels) in enumerate(class_cfg):
+        cg = cams_grad[head_key]
+        cm = cams_multi[head_key]
+        cs = cams_score[head_key]
+
+        ax_idx  = int(np.argmax(cg.mean(axis=(1,2))))
+        bg      = norm01(np.rot90(crop[2, ax_idx, :, :]))
+
+        def sl(cam): return np.rot90(cam[ax_idx, :, :])
+
+        iou_g05 = iou_grad.get(head_key, {}).get(0.5, float('nan'))
+        iou_s05 = iou_score.get(head_key, {}).get(0.5, float('nan'))
+
+        for c in range(5):
+            axes[row,c].set_facecolor('#0d0d0d')
+            axes[row,c].axis('off')
+
+        # col 0 — raw T1ce
+        axes[row,0].imshow(bg, cmap='gray', origin='upper')
+        axes[row,0].set_ylabel(cls_name, color='white',
+                               fontsize=12, fontweight='bold')
+        axes[row,0].set_title('T1ce (ham)', color='#94a3b8', fontsize=9)
+
+        # col 1 — GradCAM (dec1)
+        axes[row,1].imshow(bg, cmap='gray', origin='upper')
+        h = sl(cg)
+        if h.max() > 0:
+            axes[row,1].imshow(h, cmap='jet', alpha=CAM_ALPHA,
+                               vmin=0, vmax=1, origin='upper')
+        iou_txt = f'  IoU={iou_g05:.3f}' if not np.isnan(iou_g05) else ''
+        axes[row,1].set_title(f'GradCAM (dec1){iou_txt}',
+                               color='white', fontsize=9)
+
+        # col 2 — Multi-layer GradCAM
+        axes[row,2].imshow(bg, cmap='gray', origin='upper')
+        h = sl(cm)
+        if h.max() > 0:
+            axes[row,2].imshow(h, cmap='hot', alpha=CAM_ALPHA,
+                               vmin=0, vmax=1, origin='upper')
+        axes[row,2].set_title('Multi-layer GradCAM',
+                               color='white', fontsize=9)
+
+        # col 3 — Score-CAM
+        axes[row,3].imshow(bg, cmap='gray', origin='upper')
+        h = sl(cs)
+        if h.max() > 0:
+            axes[row,3].imshow(h, cmap='plasma', alpha=CAM_ALPHA,
+                               vmin=0, vmax=1, origin='upper')
+        iou_txt2 = f'  IoU={iou_s05:.3f}' if not np.isnan(iou_s05) else ''
+        axes[row,3].set_title(f'Score-CAM{iou_txt2}',
+                               color='white', fontsize=9)
+
+        # col 4 — GT boundary contour overlay
+        axes[row,4].imshow(bg, cmap='gray', origin='upper')
+        if gt_crop is not None:
+            gt_bin = np.isin(gt_crop[ax_idx], labels).astype(np.float32)
+            gt_rot = np.rot90(gt_bin)
+            if gt_rot.max() > 0:
+                axes[row,4].contour(gt_rot, levels=[0.5],
+                                    colors=['#00FF00'], linewidths=1.5)
+        axes[row,4].set_title('GT sınırı', color='#fbbf24', fontsize=9)
+
+    # colourbars
+    for col_i, (label, cmap) in enumerate([
+            ('GradCAM', 'jet'),
+            ('Multi-CAM', 'hot'),
+            ('Score-CAM', 'plasma')]):
+        cbar_ax = fig.add_axes([0.205*col_i + 0.165, 0.02, 0.04, 0.015])
+        sm = plt.cm.ScalarMappable(cmap=cmap,
+                                    norm=plt.Normalize(0,1))
+        sm.set_array([])
+        cb = fig.colorbar(sm, cax=cbar_ax, orientation='horizontal')
+        cb.set_label(label, color='white', fontsize=7)
+        cb.ax.xaxis.set_tick_params(color='white')
+        plt.setp(cb.ax.xaxis.get_ticklabels(), color='white', fontsize=6)
+
+    out_path = Path(output_dir) / f'{case_name}_comparison.png'
+    plt.savefig(str(out_path), dpi=180,
+                bbox_inches='tight', facecolor='#0d0d0d')
+    plt.close()
+    log(f'  Comparison grid → {out_path.name}')
+    return str(out_path)
+
+
+# ════════════════════════════════════════════════════════════════════
 # MAIN
 # ════════════════════════════════════════════════════════════════════
 
 def main():
-    import json
-
     with open(SPLIT_JSON) as f:
         split_data = json.load(f)
 
-    case_names = split_data[SPLIT]
-    if CASE_INDEX >= len(case_names):
-        print(f"CASE_INDEX {CASE_INDEX} out of range "
-              f"({len(case_names)} cases in {SPLIT})")
-        return
+    case_names = split_data[SPLIT][START_INDEX: START_INDEX + N_CASES]
 
-    case_name = case_names[CASE_INDEX]
-    case_dir  = Path(COMBINED_DIR) / case_name
-    print(f"Case     : {case_name}")
-    print(f"Crop     : {CROP}³")
-    print(f"Output   : {OUTPUT_DIR}")
+    log(f'\n{"="*60}')
+    log(f'  GradCAM / Score-CAM — A6000 edition')
+    log(f'{"="*60}')
+    log(f'  Device    : {DEVICE}')
+    log(f'  Cases     : {len(case_names)}')
+    log(f'  Methods   : GradCAM(dec1) + Multi-GradCAM + Score-CAM')
+    if DEVICE == 'cuda':
+        total = torch.cuda.get_device_properties(0).total_memory
+        log(f'  VRAM      : {total/1024**3:.1f} GB')
+    log(f'  Output    : {OUTPUT_DIR}')
+    log(f'{"="*60}')
 
-    # ── load image ────────────────────────────────────────────────────
-    raw_image = load_and_normalise(case_dir)   # (4, D, H, W)
-    D, H, W   = raw_image.shape[1:]
+    # load model
+    log('\nLoading model...')
+    model = UNet3D(base=BASE_CH).to(DEVICE)
+    ckpt  = torch.load(MODEL_PATH, map_location=DEVICE,
+                        weights_only=False)
+    model.load_state_dict(ckpt['model_state'])
+    model.eval()
+    log(f'  Epoch {ckpt["epoch"]}  val Dice {ckpt.get("val_dice","n/a")}')
 
-    # ── find tumour centre from seg if available ──────────────────────
-    try:
-        seg_path = find_file(case_dir, case_name, "_seg.nii")
-        seg      = nib.load(str(seg_path)).get_fdata().astype(np.uint8)
-        cd, ch, cw = tumour_centre(seg)
-        print(f"Tumour centroid: [{cd}, {ch}, {cw}]")
-    except FileNotFoundError:
-        cd, ch, cw = D // 2, H // 2, W // 2
-        print("No seg found — using volume centre")
+    run_diagnostic(model)
 
-    # ── centre crop ───────────────────────────────────────────────────
-    d0 = max(0, min(cd - CROP // 2, D - CROP))
-    h0 = max(0, min(ch - CROP // 2, H - CROP))
-    w0 = max(0, min(cw - CROP // 2, W - CROP))
-    crop = raw_image[:, d0:d0+CROP, h0:h0+CROP, w0:w0+CROP]
-    print(f"Crop origin: [{d0},{h0},{w0}]  shape: {crop.shape}")
+    # target layers
+    dec1_last = find_last_conv(model.dec1)
+    log(f'  dec1 last conv : {dec1_last}')
+    log(f'  dec2 last conv : {find_last_conv(model.dec2)}')
 
-    # ── load model on CPU ─────────────────────────────────────────────
-    print("\nLoading model on CPU for GradCAM...")
-    model_cpu = UNet3D(base=BASE_CH)
-    ckpt      = torch.load(MODEL_PATH, map_location="cpu",
-                            weights_only=False)
-    model_cpu.load_state_dict(ckpt["model_state"])
-    model_cpu.eval()
-    print(f"Checkpoint epoch : {ckpt['epoch']}  "
-          f"val Dice: {ckpt.get('val_dice', 'n/a')}")
-
-    gcam       = GradCAM3D(model_cpu, model_cpu.dec2)
-    tensor_cpu = torch.from_numpy(crop).unsqueeze(0).float()
-
-    # ── generate CAMs for all 3 heads ─────────────────────────────────
-    class_names = ["NCR/NET", "Ödem", "Kontrast Tutan (ET)"]
-    head_order  = [1, 0, 2]   # NCR=head1, ED=head0, ET=head2
-
-    cams = {}
-    for cls_name, head_idx in zip(class_names, head_order):
-        print(f"  Generating CAM: {cls_name} (head {head_idx})...")
-        cams[cls_name] = gcam.generate(tensor_cpu, head_idx)
-
-    # ── plot 3×4 grid ─────────────────────────────────────────────────
-    # rows: NCR / Edema / ET
-    # cols: T1ce raw | Axial overlay | Coronal overlay | Full axial slice
-    fig, axes = plt.subplots(3, 4, figsize=(22, 16), 
-                            constrained_layout=True)
-    fig.patch.set_facecolor("#0d0d0d")
-    fig.suptitle(f"GradCAM — {case_name}",
-                 color="white", fontsize=14, fontweight="bold")
-
-    for row, cls_name in enumerate(class_names):
-        cam = cams[cls_name]
-
-        # best slice per anatomical view
-        ax_idx  = int(np.argmax(cam.mean(axis=(1, 2))))
-        cor_idx = int(np.argmax(cam.mean(axis=(0, 2))))
-
-        bg_ax  = np.rot90(crop[2, ax_idx,  :, :      ])
-        bg_cor = np.rot90(crop[2, :,        cor_idx, :])
-
-        heat_ax  = np.rot90(cam[ax_idx, :,   :        ])
-        heat_cor = np.rot90(cam[:,       cor_idx, :    ])
-
-        def norm(a):
-            mn, mx = a.min(), a.max()
-            return (a - mn) / (mx - mn + 1e-8)
-
-        # col 0 — raw T1ce axial (no heatmap)
-        axes[row, 0].set_facecolor("#0d0d0d")
-        axes[row, 0].imshow(norm(bg_ax), cmap="gray", origin="upper")
-        axes[row, 0].set_title("T1ce (ham)", color="#94a3b8",
-                               fontsize=9)
-        axes[row, 0].set_ylabel(cls_name, color="white",
-                                fontsize=11, fontweight="bold")
-        axes[row, 0].axis("off")
-
-        # col 1 — axial heatmap overlay
-        axes[row, 1].set_facecolor("#0d0d0d")
-        axes[row, 1].imshow(norm(bg_ax), cmap="gray", origin="upper")
-        if heat_ax.max() > 0:
-            axes[row, 1].imshow(heat_ax, cmap="jet", alpha=0.55,
-                                vmin=0, vmax=1.0, origin="upper")
-        axes[row, 1].set_title("Aksiyal", color="white", fontsize=10)
-        axes[row, 1].axis("off")
-
-        # col 2 — coronal heatmap overlay
-        axes[row, 2].set_facecolor("#0d0d0d")
-        axes[row, 2].imshow(norm(bg_cor), cmap="gray", origin="upper")
-        if heat_cor.max() > 0:
-            axes[row, 2].imshow(heat_cor, cmap="jet", alpha=0.55,
-                                vmin=0, vmax=1.0, origin="upper")
-        axes[row, 2].set_title("Koronal", color="white", fontsize=10)
-        axes[row, 2].axis("off")
-
-        # col 3 — full axial slice for anatomical context
-        full_sl = raw_image[2, d0 + ax_idx, :, :]
-        axes[row, 3].set_facecolor("#0d0d0d")
-        axes[row, 3].imshow(np.rot90(norm(full_sl)),
-                            cmap="gray", origin="upper")
-        axes[row, 3].set_title("Tam Dilim\n(anatomik bağlam)",
-                               color="#fbbf24", fontsize=9)
-        axes[row, 3].axis("off")
-
-    # colourbar
-    cbar_ax = fig.add_axes([0.93, 0.11, 0.012, 0.75])
-    sm      = plt.cm.ScalarMappable(
-        cmap="jet", norm=plt.Normalize(vmin=0, vmax=1)
+    # IoU CSV
+    iou_csv  = Path(OUTPUT_DIR) / 'gradcam_iou.csv'
+    iou_cols = (
+        ['case', 'method', 'head', 'label_val'] +
+        [f'iou_t{str(t).replace(".", "")}' for t in IOU_THRESHOLDS]
     )
-    sm.set_array([])
-    cbar = fig.colorbar(sm, cax=cbar_ax)
-    cbar.set_label("GradCAM Aktivasyonu", color="white",
-                   fontsize=10, rotation=270, labelpad=15)
-    cbar.ax.yaxis.set_tick_params(color="white")
-    plt.setp(cbar.ax.yaxis.get_ticklabels(), color="white")
 
-    fig.subplots_adjust(left=0.05, right=0.90,
-                    top=0.94, bottom=0.02,
-                    hspace=0.08, wspace=0.05)
+    head_config = [
+        ('NCR', 1, [1]),
+        ('ED',  0, [2]),
+        ('ET',  2, [4]),
+        ('WT',  2, [1,2,4]),
+        ('TC',  2, [1,4]),
+    ]
 
-    out_path = Path(OUTPUT_DIR) / f"{case_name}_gradcam.png"
-    plt.savefig(str(out_path), dpi=200,
-                bbox_inches="tight", facecolor="#0d0d0d")
-    plt.close()
-    print(f"\nSaved → {out_path}")
+    with open(iou_csv, 'w', newline='') as iou_file:
+        iou_writer = csv.DictWriter(iou_file, fieldnames=iou_cols)
+        iou_writer.writeheader()
+
+        for case_idx, case_name in enumerate(case_names):
+            case_dir = Path(COMBINED_DIR) / case_name
+            log(f'\n[{case_idx+1}/{len(case_names)}] {case_name}')
+
+            try:
+                raw_image = load_and_normalise(case_dir)
+                gt_mask   = load_gt(case_dir)
+                D, H, W   = raw_image.shape[1:]
+
+                cd, ch, cw = (tumour_centre(gt_mask)
+                              if gt_mask is not None
+                              else (D//2, H//2, W//2))
+                d0 = max(0, min(cd-CROP//2, D-CROP))
+                h0 = max(0, min(ch-CROP//2, H-CROP))
+                w0 = max(0, min(cw-CROP//2, W-CROP))
+
+                crop    = raw_image[:, d0:d0+CROP, h0:h0+CROP, w0:w0+CROP]
+                gt_crop = (gt_mask[d0:d0+CROP, h0:h0+CROP, w0:w0+CROP]
+                           if gt_mask is not None else None)
+
+                tensor = torch.from_numpy(crop).unsqueeze(0).float().to(DEVICE)
+                log(f'  Crop [{d0},{h0},{w0}]  shape {list(crop.shape)}')
+
+                # ── GradCAM at dec1 ──────────────────────────────────
+                log('  [GradCAM dec1]')
+                gcam_dec1  = GradCAM3D(model, dec1_last)
+                cams_grad  = {}
+                iou_grad   = {}
+                for hk, hi, labels in head_config:
+                    log(f'    {hk} head_idx={hi}')
+                    cam = gcam_dec1.generate(tensor, hi, THRESH_PCT)
+                    cams_grad[hk] = cam
+                    if gt_crop is not None:
+                        ious = iou_all(cam, gt_crop, labels)
+                        iou_grad[hk] = ious
+                        row = {'case': case_name, 'method': 'gradcam',
+                               'head': hk, 'label_val': str(labels)}
+                        for t in IOU_THRESHOLDS:
+                            row[f'iou_t{str(t).replace(".","")}'] = \
+                                ious.get(t, float('nan'))
+                        iou_writer.writerow(row)
+                        log(f'    IoU: '
+                            f'{" ".join(f"t{t}={v:.3f}" for t,v in ious.items())}')
+                gcam_dec1.remove_hooks()
+                torch.cuda.empty_cache()
+
+                # ── Multi-layer GradCAM ──────────────────────────────
+                log('  [Multi-layer GradCAM]')
+                cams_multi = {}
+                for hk, hi, labels in head_config:
+                    log(f'    {hk}')
+                    cam = gradcam_multilayer(model, tensor, hi, THRESH_PCT)
+                    cams_multi[hk] = cam
+                    if gt_crop is not None:
+                        ious = iou_all(cam, gt_crop, labels)
+                        row  = {'case': case_name, 'method': 'multi_gradcam',
+                                'head': hk, 'label_val': str(labels)}
+                        for t in IOU_THRESHOLDS:
+                            row[f'iou_t{str(t).replace(".","")}'] = \
+                                ious.get(t, float('nan'))
+                        iou_writer.writerow(row)
+
+                # ── Score-CAM ────────────────────────────────────────
+                log('  [Score-CAM]')
+                cams_score = {}
+                iou_score  = {}
+                for hk, hi, labels in head_config:
+                    log(f'    {hk} ({SCORE_CAM_CH} channels)...')
+                    cam = score_cam(model, tensor, hi, dec1_last,
+                                    n_channels=SCORE_CAM_CH,
+                                    thresh_pct=THRESH_PCT)
+                    cams_score[hk] = cam
+                    if gt_crop is not None:
+                        ious = iou_all(cam, gt_crop, labels)
+                        iou_score[hk] = ious
+                        row  = {'case': case_name, 'method': 'score_cam',
+                                'head': hk, 'label_val': str(labels)}
+                        for t in IOU_THRESHOLDS:
+                            row[f'iou_t{str(t).replace(".","")}'] = \
+                                ious.get(t, float('nan'))
+                        iou_writer.writerow(row)
+                        log(f'    IoU: '
+                            f'{" ".join(f"t{t}={v:.3f}" for t,v in ious.items())}')
+
+                # ── Comparison grid ──────────────────────────────────
+                plot_comparison_grid(
+                    case_name  = case_name,
+                    crop       = crop,
+                    gt_crop    = gt_crop,
+                    cams_grad  = cams_grad,
+                    cams_multi = cams_multi,
+                    cams_score = cams_score,
+                    iou_grad   = iou_grad,
+                    iou_score  = iou_score,
+                    raw_image  = raw_image,
+                    d0         = d0,
+                    output_dir = OUTPUT_DIR,
+                )
+
+                del tensor
+                torch.cuda.empty_cache()
+
+            except Exception as e:
+                log(f'  ERROR: {e}')
+                import traceback; traceback.print_exc()
+
+    # aggregate IoU summary
+    log(f'\n{"="*60}')
+    log(f'  IoU Summary')
+    log(f'{"="*60}')
+    try:
+        import pandas as pd
+        df = pd.read_csv(iou_csv)
+        for method in ['gradcam', 'score_cam']:
+            log(f'\n  Method: {method}')
+            sub = df[df['method'] == method]
+            for t in IOU_THRESHOLDS:
+                col = f'iou_t{str(t).replace(".", "")}'
+                if col in sub.columns:
+                    s = sub.groupby('head')[col].agg(['mean','std'])
+                    log(f'    t={t}')
+                    log(s.to_string())
+    except Exception as e:
+        log(f'  Could not summarise: {e}')
+
+    log(f'\n{"="*60}')
+    log(f'  Done → {OUTPUT_DIR}')
+    log(f'{"="*60}')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

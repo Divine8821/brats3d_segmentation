@@ -18,6 +18,8 @@ Evaluated on **245 cases** from the held-out validation set.
 
 **Best checkpoint:** epoch 66, Val Dice = 0.7950, Train Loss = 1.0707
 
+**Best Model:** https://drive.google.com/file/d/1jhnkZwZl7cu-MNN5DDgKZI41d9vc27X1/view?usp=sharing
+
 ---
 
 ## Architecture
@@ -63,6 +65,62 @@ Train loss steadily declined from ~1.13 to ~1.00; validation Dice stabilised at 
 
 ---
 
+## Explainability Results
+
+### BraTS2021_00247_ED_guidedbp.png
+
+![BraTS2021_00247_ED_guidedbp.png](analysis/explainability/guidedbp/BraTS2021_00247_ED_guidedbp.png)
+
+### BraTS2021_00247_ET_guidedbp.png
+
+![BraTS2021_00247_ET_guidedbp.png](analysis/explainability/guidedbp/BraTS2021_00247_ET_guidedbp.png)
+
+### BraTS2021_00247_NCR_guidedbp.png
+
+![BraTS2021_00247_NCR_guidedbp.png](analysis/explainability/guidedbp/BraTS2021_00247_NCR_guidedbp.png)
+
+### ig_heatmap.png
+
+![ig_heatmap.png](analysis/explainability/ig/ig_heatmap.png)
+
+### ig_summary_chart.png
+
+![ig_summary_chart.png](analysis/explainability/ig/ig_summary_chart.png)
+
+### BraTS2021_00247_ED_inputxgradient.png
+
+![BraTS2021_00247_ED_inputxgradient.png](analysis/explainability/inputxgradient/BraTS2021_00247_ED_inputxgradient.png)
+
+### BraTS2021_00247_ET_inputxgradient.png
+
+![BraTS2021_00247_ET_inputxgradient.png](analysis/explainability/inputxgradient/BraTS2021_00247_ET_inputxgradient.png)
+
+### BraTS2021_00247_NCR_inputxgradient.png
+
+![BraTS2021_00247_NCR_inputxgradient.png](analysis/explainability/inputxgradient/BraTS2021_00247_NCR_inputxgradient.png)
+
+### shap_modality_heatmap.png
+
+![shap_modality_heatmap.png](analysis/explainability/shap/shap_modality_heatmap.png)
+
+### shap_modality_summary.png
+
+![shap_modality_summary.png](analysis/explainability/shap/shap_modality_summary.png)
+
+### BraTS2021_00247_ED_smoothgrad.png
+
+![BraTS2021_00247_ED_smoothgrad.png](analysis/explainability/smoothgrad/BraTS2021_00247_ED_smoothgrad.png)
+
+### BraTS2021_00247_ET_smoothgrad.png
+
+![BraTS2021_00247_ET_smoothgrad.png](analysis/explainability/smoothgrad/BraTS2021_00247_ET_smoothgrad.png)
+
+### BraTS2021_00247_NCR_smoothgrad.png
+
+![BraTS2021_00247_NCR_smoothgrad.png](analysis/explainability/smoothgrad/BraTS2021_00247_NCR_smoothgrad.png)
+
+---
+
 ## Project Structure
 
 ```
@@ -80,7 +138,14 @@ brats3d_segmentation/
 │   ├── precompute_morph.py # Pre-computes distance transform maps
 │   └── run_analysis.py     # Batch evaluation → aggregate_metrics.csv
 ├── analysis/
-│   └── aggregate_metrics.csv  # Per-region evaluation results (245 cases)
+│   ├── aggregate_metrics.csv  # Per-region evaluation summary (245 cases)
+│   ├── per_case_metrics.csv   # Per-case validation/test metrics
+│   └── explainability/
+│       ├── guidedbp/          # Guided Backprop saliency maps
+│       ├── ig/                # Integrated Gradients heatmaps + summary chart
+│       ├── inputxgradient/    # Input x Gradient saliency maps
+│       ├── shap/              # SHAP modality attribution plots
+│       └── smoothgrad/        # SmoothGrad saliency maps
 ├── checkpoints/            # Model weights (not in git — use Git LFS or Releases)
 ├── runs/
 │   └── training_progression.png

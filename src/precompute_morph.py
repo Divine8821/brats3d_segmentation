@@ -8,7 +8,11 @@ Skips cases already cached — safe to rerun if interrupted.
 
 Run from project root:
     python src/precompute_morph_local.py
+
+Demo mode: set DEMO_MODE = True to process only DEMO_N_CASES cases.
+This is useful for class demonstrations where full dataset is too large.
 """
+import gc
 import sys
 import time
 import torch
@@ -20,15 +24,22 @@ from scipy.ndimage import (distance_transform_edt,
                            binary_erosion, binary_dilation)
 
 # ─── CONFIG ──────────────────────────────────────────────────────────
-COMBINED_DIR = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\combined"
-SPLIT_JSON   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\split.json"
+COMBINED_DIR = r"C:\Users\Divine\Desktop\Final_Project\brats_student\data\combined"
+SPLIT_JSON   = r"C:\Users\Divine\Desktop\Final_Project\brats_student\data\split.json"
 COMPUTE_ALL  = True
+
+# ── Demo mode ─────────────────────────────────────────────────────────
+# Set DEMO_MODE = True to process only a small subset for class demos.
+# Uses 1 worker and explicit memory cleanup to stay within laptop RAM.
+DEMO_MODE    = True
+DEMO_N_CASES = 5   # number of cases to process in demo mode
+# ─────────────────────────────────────────────────────────────────────
 
 # Victus 15 tuning
 # 16GB RAM — keep workers low to avoid memory pressure
 # scipy uses ~500MB RAM per worker during distance transform
 # 2 workers × 500MB = 1GB peak — safe for 16GB
-N_WORKERS    = 2
+N_WORKERS    = 1 if DEMO_MODE else 2
 
 # progress save — writes a checkpoint every N cases
 # lets you resume if Windows decides to update overnight
@@ -169,6 +180,8 @@ def process_case(case_dir: Path) -> tuple[str, str, float]:
             os.replace(tmp, bound_path)
 
         elapsed = time.time() - t0
+        del seg
+        gc.collect()
         return case_name, "done", elapsed
 
     except Exception as e:
@@ -205,6 +218,9 @@ def main():
         cases = [combined / name for name in data["train"]
                  if (combined / name).exists()]
 
+    if DEMO_MODE:
+        cases = cases[:DEMO_N_CASES]
+
     # load checkpoint — skip already done cases
     already_done = load_already_done()
     pending      = [c for c in cases
@@ -215,8 +231,10 @@ def main():
                     )]
 
     print(f"{'='*60}")
+    if DEMO_MODE:
+        print(f"  DEMO MODE — {DEMO_N_CASES} cases only")
     print(f"  Precompute Morph + Boundary Maps")
-    print(f"  HP Victus 15 — {N_WORKERS} workers")
+    print(f"  HP Victus 15 — {N_WORKERS} worker(s)")
     print(f"{'='*60}")
     print(f"  Total cases    : {len(cases)}")
     print(f"  Already cached : {len(cases) - len(pending)}")
@@ -228,37 +246,37 @@ def main():
         print("All cases already cached. Nothing to do.")
         return
 
-    # ── estimate time ─────────────────────────────────────────────
-    # run 3 cases to estimate speed
-    print("Estimating speed on 3 cases...")
+    # ── estimate time (skipped in demo mode to not waste cases) ───────
     sample_times = []
-    for sample_dir in pending[:3]:
-        _, status, elapsed = process_case(sample_dir)
-        if status in ("done", "skip"):
-            sample_times.append(elapsed)
-            print(f"  {sample_dir.name}: {elapsed:.1f}s")
-        mark_done(sample_dir.name)
+    if not DEMO_MODE:
+        print("Estimating speed on 3 cases...")
+        for sample_dir in pending[:3]:
+            _, status, elapsed = process_case(sample_dir)
+            if status in ("done", "skip"):
+                sample_times.append(elapsed)
+                print(f"  {sample_dir.name}: {elapsed:.1f}s")
+            mark_done(sample_dir.name)
 
-    remaining  = pending[3:]
-    if sample_times:
-        avg_time   = sum(sample_times) / len(sample_times)
-        total_est  = avg_time * len(remaining) / N_WORKERS
-        hours      = int(total_est // 3600)
-        minutes    = int((total_est % 3600) // 60)
-        print(f"\n  Avg per case : {avg_time:.1f}s")
-        print(f"  Estimated    : {hours}h {minutes}m "
-              f"({N_WORKERS} workers)\n")
+        pending = pending[3:]
+        if sample_times:
+            avg_time  = sum(sample_times) / len(sample_times)
+            total_est = avg_time * len(pending) / N_WORKERS
+            hours     = int(total_est // 3600)
+            minutes   = int((total_est % 3600) // 60)
+            print(f"\n  Avg per case : {avg_time:.1f}s")
+            print(f"  Estimated    : {hours}h {minutes}m "
+                  f"({N_WORKERS} workers)\n")
 
     # ── main processing loop ───────────────────────────────────────
     done = skip = no_seg = errors = 0
-    completed  = 3   # already did 3 samples above
+    completed  = len(sample_times)  # 0 in demo mode, 3 otherwise
     t_start    = time.time()
     times_done = sample_times.copy()
 
     with ThreadPoolExecutor(max_workers=N_WORKERS) as ex:
         futures = {
             ex.submit(process_case_safe, case_dir): case_dir
-            for case_dir in remaining
+            for case_dir in pending
         }
 
         for future in as_completed(futures):
@@ -310,7 +328,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"  Precomputation complete")
     print(f"  Time taken : {h}h {m}m")
-    print(f"  Done       : {done + 3}")
+    print(f"  Done       : {done + len(sample_times)}")
     print(f"  Skipped    : {skip}  (already cached)")
     print(f"  No seg     : {no_seg}")
     print(f"  Errors     : {errors}")

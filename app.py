@@ -7,6 +7,7 @@ import nibabel as nib
 import torch
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
 import pandas as pd
 import plotly.graph_objects as go
 from skimage import measure
@@ -17,7 +18,7 @@ from monai.inferers import SlidingWindowInferer
 # ─── SETUP PATHS ─────────────────────────────────────────────────────
 # Points to YOUR actual project src folder
 PROJECT_SRC = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\src"
-MODEL_PATH  = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\checkpoints\model_epoch_090.pt"
+MODEL_PATH  = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\checkpoints\best_model.pt"
 
 sys.path.insert(0, PROJECT_SRC)
 
@@ -95,9 +96,10 @@ def plot_3d_mesh(seg: np.ndarray) -> go.Figure:
         4: ("Enhancing Tumor",   "royalblue"),
     }
     for val, (name, color) in label_cfg.items():
-        if not np.any(low == val):
+        binary = (low == val)
+        if not np.any(binary) or np.all(binary):
             continue
-        verts, faces, _, _ = measure.marching_cubes(low == val, level=0.5)
+        verts, faces, _, _ = measure.marching_cubes(binary, level=0.5)
         x, y, z = verts.T
         i, j, k = faces.T
         fig.add_trace(go.Mesh3d(
@@ -365,7 +367,7 @@ with col_tables:
 
     # metrics table
     if d["metrics"]:
-        st.subheader("📊 Değerlednirme Metrikler")
+        st.subheader("📊 Değerlendirme Metrikler")
         metric_rows = []
         for region, m in d["metrics"].items():
             metric_rows.append({
@@ -416,3 +418,109 @@ for col, key, title in zip(
         plt.tight_layout(pad=0)
         st.pyplot(fig, use_container_width=True)
         plt.close(fig)
+
+st.divider()
+
+# ─── GRADCAM ──────────────────────────────────────────────────────────
+st.subheader("🔥 GradCAM Explainability")
+
+@st.cache_resource
+def _load_model_cpu():
+    m = UNet3D(base=32)
+    ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
+    m.load_state_dict(ckpt["model_state"])
+    m.eval()
+    return m
+
+
+def _build_gradcam_figure(image: np.ndarray, pred: np.ndarray):
+    from gradcam import GradCAM3D
+    CROP = 128
+
+    coords = np.argwhere(pred > 0)
+    if len(coords) == 0:
+        centre = [s // 2 for s in pred.shape]
+    else:
+        centre = [int(x) for x in coords.mean(axis=0)]
+
+    S = image.shape[1:]
+    o = [max(0, min(centre[i] - CROP // 2, S[i] - CROP)) for i in range(3)]
+    crop = image[:, o[0]:o[0]+CROP, o[1]:o[1]+CROP, o[2]:o[2]+CROP]
+
+    model_cpu  = _load_model_cpu()
+    gcam       = GradCAM3D(model_cpu, model_cpu.dec1)
+    tensor_cpu = torch.from_numpy(crop).unsqueeze(0).float()
+
+    class_names = ["NCR/NET", "Ödem (ED)", "Kontrast Tutan (ET)"]
+    head_order  = [1, 0, 2]
+    cams = {cls: gcam.generate(tensor_cpu, hidx)
+            for cls, hidx in zip(class_names, head_order)}
+
+    def norm(a):
+        mn, mx = a.min(), a.max()
+        return (a - mn) / (mx - mn + 1e-8)
+
+    fig, axes = plt.subplots(3, 4, figsize=(20, 13))
+    fig.patch.set_facecolor("#0d0d0d")
+    fig.suptitle("GradCAM – Tümör Sınıfı Aktivasyonları",
+                 color="white", fontsize=13, fontweight="bold")
+
+    for row, cls_name in enumerate(class_names):
+        cam     = cams[cls_name]
+        ax_idx  = int(np.argmax(cam.mean(axis=(1, 2))))
+        cor_idx = int(np.argmax(cam.mean(axis=(0, 2))))
+
+        bg_ax    = np.rot90(crop[2, ax_idx, :, :])
+        bg_cor   = np.rot90(crop[2, :, cor_idx, :])
+        heat_ax  = np.rot90(cam[ax_idx, :, :])
+        heat_cor = np.rot90(cam[:, cor_idx, :])
+
+        for c in range(4):
+            axes[row, c].set_facecolor("#0d0d0d")
+            axes[row, c].axis("off")
+
+        axes[row, 0].imshow(norm(bg_ax), cmap="gray", origin="upper")
+        axes[row, 0].set_title("T1ce (raw)", color="#94a3b8", fontsize=9)
+        axes[row, 0].set_ylabel(cls_name, color="white", fontsize=11, fontweight="bold")
+
+        axes[row, 1].imshow(norm(bg_ax), cmap="gray", origin="upper")
+        if heat_ax.max() > 0:
+            axes[row, 1].imshow(heat_ax, cmap="jet", alpha=0.75,
+                                vmin=0, vmax=1.0, origin="upper")
+        axes[row, 1].set_title("Axial", color="white", fontsize=10)
+
+        axes[row, 2].imshow(norm(bg_cor), cmap="gray", origin="upper")
+        if heat_cor.max() > 0:
+            axes[row, 2].imshow(heat_cor, cmap="jet", alpha=0.75,
+                                vmin=0, vmax=1.0, origin="upper")
+        axes[row, 2].set_title("Coronal", color="white", fontsize=10)
+
+        full_sl = image[2, o[0] + ax_idx, :, :]
+        axes[row, 3].imshow(np.rot90(norm(full_sl)), cmap="gray", origin="upper")
+        axes[row, 3].set_title("Full slice\n(context)", color="#fbbf24", fontsize=9)
+
+    cbar_ax = fig.add_axes((0.93, 0.11, 0.012, 0.75))
+    sm = plt.cm.ScalarMappable(cmap="jet", norm=mcolors.Normalize(0, 1))
+    sm.set_array([])
+    cbar = fig.colorbar(sm, cax=cbar_ax)
+    cbar.set_label("GradCAM activation", color="white",
+                   fontsize=10, rotation=270, labelpad=15)
+    cbar.ax.yaxis.set_tick_params(color="white")
+    plt.setp(cbar.ax.yaxis.get_ticklabels(), color="white")
+
+    fig.subplots_adjust(left=0.05, right=0.90, top=0.94, bottom=0.02,
+                        hspace=0.10, wspace=0.05)
+    return fig
+
+
+if "gradcam_fig" not in st.session_state:
+    st.caption("Generates a 3×4 grid: one row per tumour class (NCR, ED, ET), "
+               "columns show T1ce raw · axial overlay · coronal overlay · full-slice context.")
+    if st.button("▶ Run GradCAM Analysis", help="Runs on CPU — expect ~30 s"):
+        with st.spinner("Computing GradCAM activations on CPU..."):
+            gc_fig = _build_gradcam_figure(d["image"], d["pred"])
+            st.session_state.gradcam_fig = gc_fig
+        st.rerun()
+
+if "gradcam_fig" in st.session_state:
+    st.pyplot(st.session_state.gradcam_fig, use_container_width=True)

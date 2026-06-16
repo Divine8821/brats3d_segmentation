@@ -19,10 +19,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from evaluate import evaluate_case, print_eval_report
 
 # ─── CONFIG ──────────────────────────────────────────────────────────
-PRED_DIR   = "/workspace/predictions/multihead3"
-COMBINED   = "/workspace/data/combined"
-SPLIT_JSON = "/workspace/data/split.json"
-OUT_DIR    = "/workspace/analysis/multihead3"
+PRED_DIR   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\predictions\multihead"
+COMBINED   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\combined"
+SPLIT_JSON = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\split.json"
+OUT_DIR    = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\analysis"
 SPLIT      = "test"    # "val" or "test"
 # ─────────────────────────────────────────────────────────────────────
 

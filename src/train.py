@@ -22,13 +22,13 @@ from model   import UNet3D
 from losses  import MultiHeadLoss
 
 # ─── CONFIG ──────────────────────────────────────────────────────────
-DEBUG        = False
+DEBUG        = True
 
-COMBINED_DIR = "/workspace/data/combined"
-SPLIT_JSON   = "/workspace/data/split.json"
-CKPT_DIR     = Path("/workspace/checkpoints")
-LOG_FILE     = Path("/workspace/runs/train_multihead.log")
-RESUME_CKPT = "/workspace/checkpoints/model_epoch_050.pt"   # set to checkpoint path to resume
+COMBINED_DIR = r"C:\Users\Divine\Desktop\Final_Project\brats_student\data\combined"
+SPLIT_JSON   = r"C:\Users\Divine\Desktop\Final_Project\brats_student\data\split.json"
+CKPT_DIR     = Path(r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\checkpoints_debug") if DEBUG else Path("checkpoints")
+LOG_FILE     = Path(r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\runs\train_multihead.log")
+RESUME_CKPT = None   # set to checkpoint path to resume
 
 DEVICE       = "cuda" if torch.cuda.is_available() else "cpu"
 EPOCHS       = 3    if DEBUG else 200
@@ -232,7 +232,7 @@ def save_checkpoint(path:       Path,
         "train_loss":   train_loss,
         "val_dice":     val_dice,
     }, path)
-    log(f"  → checkpoint saved: {path.name}")
+    log(f"  -> checkpoint saved: {path.name}")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -321,8 +321,8 @@ def main():
 
     # ── training loop ──────────────────────────────────────────────────
     for epoch in range(start_epoch, EPOCHS + 1):
-        log(f"\n── Epoch {epoch}/{EPOCHS} "
-            f"─────────────────────────────────────")
+        log(f"\n-- Epoch {epoch}/{EPOCHS} "
+            f"-------------------------------")
 
         t0         = time.time()
         train_loss = run_epoch(
@@ -352,7 +352,7 @@ def main():
                 epoch, net, opt, scaler, sched,
                 train_loss, val_dice,
             )
-            log(f"  ★ new best val Dice:{best_val_dice:.4f}")
+            log(f"  new best val Dice:{best_val_dice:.4f}")
         else:
             if epoch > WARMUP_EPOCHS:
                 epochs_no_imp += 1
