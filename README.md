@@ -1,6 +1,6 @@
 # BraTS3D Segmentation — 3D U-Net with Morphological Attention
 
-A 3D U-Net trained on BraTS2020 + BraTS2021 for multi-class brain tumour segmentation with morphological attention gates, squeeze-and-excitation encoder blocks, and boundary-aware losses.
+A 3D U-Net trained on BraTS2020 + BraTS2021 for multi-class brain tumour segmentation with morphological attention gates, squeeze-and-excitation encoder blocks, iterative refinement and multihead and auxiliary losses.
 
 ---
 
