@@ -1,0 +1,12 @@
+GT QUALITY COMPARISON REPORT
+============================================================
+
+Cross-split duplicate pairs checked: 162
+Images identical (true duplicates)  : 162
+GT masks identical                  : 143
+GT masks DIFFERENT                  : 19
+
+FINDING: 19/162 (11.7%) duplicate pairs have DIFFERENT ground truth annotations despite identical source images. This suggests BraTS2021 re-annotated some previously-overlapping BraTS2020 cases. If the older-origin GT is lower quality or less consistent, this would explain lower Dice on the contaminated subset WITHOUT requiring a leakage-based explanation.
+
+Mean inter-annotation Dice (WT) for differing pairs: 0.9997
+(Lower values indicate substantial re-annotation; values close to 1.0 indicate only minor label revisions.)

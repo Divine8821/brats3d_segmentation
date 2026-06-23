@@ -4,17 +4,33 @@ A 3D U-Net trained on BraTS2020 + BraTS2021 for multi-class brain tumour segment
 
 ---
 
+## ⚠️ Data Leakage Notice
+
+**The combined dataset exhibits significant data leakage** between train/val/test splits. The analysis detected:
+
+| Split | Nominal Cases | Unique Cases | Contaminated Cases | Clean Cases |
+|---|---|---|---|---|
+| **Train** | 1,133 | 953 | N/A | 953 |
+| **Validation** | 242 | 235 | 95 | 147 |
+| **Test** | 245 | 238 | 84 | 161 |
+
+**95 validation cases** and **84 test cases** have near-duplicates or overlaps with the training set. Results reported below are on **clean (uncontaminated) test cases only** (n=161).
+
+---
+
 ## Results
 
-Evaluated on **245 cases** from the held-out validation set.
+### Clean Test Set Performance (n=161 uncontaminated cases)
 
-| Region | Mean Dice | Std Dice | Mean HD95 (mm) | Sensitivity | Specificity |
-|---|---|---|---|---|---|
-| **Whole Tumour (WT)** | **0.9085** | 0.0986 | 6.36 | 0.8956 | 0.9992 |
-| **Tumour Core (TC)** | **0.8389** | 0.2740 | 5.77 | 0.8320 | 0.9998 |
-| **Enhancing Tumour (ET)** | **0.8424** | 0.2042 | 4.07 | 0.8714 | 0.9996 |
-| NCR (Necrotic Core) | 0.7113 | 0.3421 | 5.44 | 0.6760 | 0.9999 |
-| Edema | 0.8120 | 0.1910 | 7.34 | 0.8217 | 0.9986 |
+Evaluated on **161 clean test cases** after removing cases with data leakage.
+
+| Region | Mean Dice | Std Dice | Mean HD95 (mm) | Std HD95 (mm) |
+|---|---|---|---|---|
+| **Whole Tumour (WT)** | **0.923** | 0.094 | 5.43 | 10.43 |
+| **Tumour Core (TC)** | **0.901** | 0.198 | 4.54 | 13.32 |
+| **Enhancing Tumour (ET)** | **0.882** | 0.170 | 7.41 | 41.54 |
+| NCR (Necrotic Core) | 0.792 | 0.294 | 24.37 | 85.35 |
+| Edema | 0.851 | 0.167 | 5.68 | 10.56 |
 
 **Best checkpoint:** epoch 66, Val Dice = 0.7950, Train Loss = 1.0707
 

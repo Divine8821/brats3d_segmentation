@@ -1,0 +1,6 @@
+Region,Dice (mean),Dice (std),HD95 (mean),HD95 (std)
+Whole Tumor (WT),0.923,0.094,5.43,10.43
+Tumor Core (TC),0.901,0.198,4.54,13.32
+Enhancing Tumor (ET),0.882,0.17,7.41,41.54
+NCR,0.792,0.294,24.37,85.35
+Edema,0.851,0.167,5.68,10.56

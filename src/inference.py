@@ -26,7 +26,7 @@ DEBUG        = False
 COMBINED_DIR = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\combined"
 SPLIT_JSON   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\data\split.json"
 MODEL_PATH   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\checkpoints\best_model.pt"
-OUTPUT_DIR   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\predictions\multihead"
+OUTPUT_DIR   = r"C:\Users\Divine\Desktop\Final_Project\brats3d_segmentation\predictions\multihead_one_pass"
 DATASET      = "test"       # "train" | "val" | "test"
 
 DEVICE       = "cuda" if torch.cuda.is_available() else "cpu"
